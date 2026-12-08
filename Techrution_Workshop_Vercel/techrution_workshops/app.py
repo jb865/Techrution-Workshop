@@ -27,10 +27,10 @@ ACCOUNT = '03136024723'
 ACCOUNT_TITLE = 'Muhmammad Junaid Ali Qureshi'
 MAX_UPLOAD = 4 * 1024 * 1024
 Image.MAX_IMAGE_PIXELS = 25_000_000
-# Local default requested by the institute. Override before public deployment.
+# Configure the institute's chosen admin password explicitly for public hosting.
 ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', '7322' if not ON_VERCEL else '')
-if ON_VERCEL and (len(ADMIN_PASSWORD) < 12 or len(os.getenv('SESSION_SECRET','')) < 32):
-    raise RuntimeError('Set a strong ADMIN_PASSWORD (12+ characters) and SESSION_SECRET (32+ characters) for public hosting.')
+if ON_VERCEL and (not ADMIN_PASSWORD or len(os.getenv('SESSION_SECRET','')) < 32):
+    raise RuntimeError('Set ADMIN_PASSWORD and SESSION_SECRET (32+ characters) for public hosting.')
 secret_path = DATA / '.session_secret'
 if not os.getenv('SESSION_SECRET') and not secret_path.exists():
     try:
