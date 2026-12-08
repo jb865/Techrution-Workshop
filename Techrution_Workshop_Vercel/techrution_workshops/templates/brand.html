@@ -1,0 +1,3 @@
+{% macro brand(href='/', extra='', label='') -%}
+<a class="brand {{extra}}" href="{{href}}" aria-label="Techrution Institute of Technology{% if label %} — {{label}}{% endif %}">{% if brand_logo %}<img class="institute-logo" src="{{brand_logo}}" alt="" aria-hidden="true">{% endif %}<span class="brand-text"><strong>TECHRUTION</strong><small>INSTITUTE OF TECHNOLOGY</small></span>{% if label %}<span class="brand-label">{{label}}</span>{% endif %}</a>
+{%- endmacro %}
