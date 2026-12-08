@@ -1,0 +1,11 @@
+data/
+.venv/
+__pycache__/
+*.sqlite3
+.env
+*service-account*.json
+preview.html
+make_preview.py
+test_portal.py
+*.bat
+launch_portal.py
