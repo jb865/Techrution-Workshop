@@ -21,7 +21,7 @@ class PortalTest(unittest.TestCase):
             self.assertEqual(client.get('/admin',follow_redirects=False).headers['location'],'/admin/login')
             login=client.get('/admin/login'); self.assertEqual(login.status_code,200)
             r=client.post('/admin/login',data={'token':token(login.text),'password':'7322'},follow_redirects=False); self.assertEqual(r.status_code,303)
-            dashboard=client.get('/admin'); self.assertEqual(dashboard.status_code,200); self.assertNotIn('name="venue"',dashboard.text); self.assertIn('id="pakistan-map"',dashboard.text); self.assertEqual(client.get('/static/pakistan-map.json').status_code,200)
+            dashboard=client.get('/admin'); self.assertEqual(dashboard.status_code,200); self.assertIn('WhatsApp booking contact',dashboard.text); self.assertEqual(client.post('/admin/contact',data={'token':token(dashboard.text),'whatsapp_number':'03000000000'},follow_redirects=False).status_code,303); self.assertNotIn('name="venue"',dashboard.text); self.assertIn('id="pakistan-map"',dashboard.text); self.assertEqual(client.get('/static/pakistan-map.json').status_code,200)
             first=(now().date()+timedelta(days=1)).isoformat()
             r=client.post('/admin/workshops',data={'token':token(dashboard.text),'wid':1,'slug':'etsy','title':'Etsy Selling Workshop','category':'E-commerce','description':'Test workshop','topics':'Product research\nListings','start_date':first,'start_time':'18:00','active':1},follow_redirects=False); self.assertEqual(r.status_code,303)
             visitor=TestClient(app,headers={'user-agent':'Mozilla/5.0 Browser'}); home=visitor.get('/?utm_source=facebook'); self.assertIn('03136024723',home.text); self.assertIn(first+'|11:00',home.text); self.assertIn(first+'|18:00',home.text); self.assertIn('data-analytics-token="'+token(home.text)+'"',home.text)
@@ -33,7 +33,7 @@ class PortalTest(unittest.TestCase):
             self.assertEqual(visitor.post('/analytics/event',json={'token':token(home.text),'kind':'page','page':'private-data'}).status_code,400)
             img=io.BytesIO(); Image.new('RGB',(100,100),'white').save(img,format='PNG')
             data={'token':token(home.text),'workshop_id':1,'session_slot':first+'|18:00','name':'Test Student','phone':'03001234567','email':'test@example.com','consent':'yes'}
-            r=visitor.post('/book',data=data,files={'receipt':('proof.png',img.getvalue(),'image/png')},follow_redirects=False); self.assertEqual(r.status_code,303,r.text[:500]); self.assertIn('submitted=',r.headers['location'])
+            r=visitor.post('/book',data=data,files={'receipt':('proof.png',img.getvalue(),'image/png')},follow_redirects=False); self.assertEqual(r.status_code,303,r.text[:500]); self.assertIn('submitted=',r.headers['location']); confirmation=visitor.get(r.headers['location']); self.assertIn('Message on WhatsApp',confirmation.text); self.assertIn('https://wa.me/923000000000?',confirmation.text)
             with db() as c: b=c.execute('SELECT * FROM bookings').fetchone(); bid=b['id']; self.assertEqual(b['status'],'Pending'); self.assertEqual(b['session_time'],'18:00')
             self.assertNotIn('test@example.com',client.get('/admin/export').text)
             self.assertEqual(visitor.get('/admin/receipt/'+bid).status_code,403)

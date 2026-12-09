@@ -1,5 +1,6 @@
 """Techrution workshop portal. Run: uvicorn app:app --host 127.0.0.1 --port 8000"""
-import os, sqlite3, secrets, hmac, re, uuid, io, csv, json, time
+import os, sqlite3, secrets, hmac, re, uuid, io, csv, json, time, logging
+from urllib.parse import urlencode
 import analytics as insights
 from database import connect, POSTGRES, IntegrityError
 from pathlib import Path
@@ -39,7 +40,7 @@ if not os.getenv('SESSION_SECRET') and not secret_path.exists():
     except FileExistsError: pass
 SECRET = os.getenv('SESSION_SECRET') or secret_path.read_text().strip()
 app = FastAPI(title='Techrution Workshops', docs_url=None, redoc_url=None, openapi_url=None)
-app.add_middleware(SessionMiddleware, secret_key=SECRET, same_site='lax', https_only=ON_VERCEL or os.getenv('HTTPS_ONLY')=='1', max_age=8*3600)
+app.add_middleware(SessionMiddleware, secret_key=SECRET, session_cookie='techrution_session_v2', same_site='lax', https_only=ON_VERCEL or os.getenv('HTTPS_ONLY')=='1', max_age=8*3600)
 app.mount('/static', StaticFiles(directory=ROOT/'static'), name='static')
 env = Environment(loader=FileSystemLoader(ROOT/'templates'), autoescape=select_autoescape(['html','xml']))
 # Use the institute's actual uploaded logo when available; otherwise use plain text branding.
@@ -67,6 +68,7 @@ def init():
         CREATE TABLE IF NOT EXISTS bookings(id TEXT PRIMARY KEY, workshop_id INTEGER NOT NULL REFERENCES workshops(id), workshop_title TEXT NOT NULL, session_date TEXT NOT NULL, session_time TEXT NOT NULL, name TEXT NOT NULL, phone TEXT NOT NULL, email TEXT NOT NULL, receipt BLOB NOT NULL, receipt_hash TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'Pending', created_at TEXT NOT NULL, approved_at TEXT, sheet_status TEXT NOT NULL DEFAULT 'Not applicable', sheet_error TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS login_attempts(ip TEXT PRIMARY KEY, attempts INTEGER NOT NULL, expires REAL NOT NULL);
         CREATE UNIQUE INDEX IF NOT EXISTS unique_student_session ON bookings(workshop_id, session_date, lower(email)) WHERE status != 'Rejected';''')
+        c.execute('CREATE TABLE IF NOT EXISTS portal_settings (setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL)')
         insights.initialize(c)
         for seed in SEEDS: c.execute('INSERT INTO workshops(slug,title,category,description,topics) VALUES(?,?,?,?,?) ON CONFLICT(slug) DO NOTHING',seed)
 init()
@@ -106,15 +108,26 @@ def csrf(req):
     if 'csrf' not in req.session: req.session['csrf']=secrets.token_urlsafe(32)
     return req.session['csrf']
 def check_csrf(req,token):
-    if not token or not hmac.compare_digest(req.session.get('csrf',''),token): raise HTTPException(403,'Invalid form token. Refresh the page and try again.')
+    if not token or not hmac.compare_digest(str(req.session.get('csrf','')).encode('utf-8'),token.encode('utf-8')): raise HTTPException(403,'Invalid form token. Refresh the page and try again.')
 def admin_only(req):
     if not req.session.get('admin') or not ADMIN_PASSWORD: raise HTTPException(403,'Admin login required.')
 def render(req, template, **kwargs):
     return HTMLResponse(env.get_template(template).render(csrf=csrf(req), fee=FEE, account=ACCOUNT, account_title=ACCOUNT_TITLE, **kwargs))
 def redirect(url): return RedirectResponse(url,status_code=303)
-def home(req, error='', success='', status=200):
-    with db() as c: ws=[workshop_view(w) for w in c.execute('SELECT * FROM workshops WHERE active=1 ORDER BY id')]
-    r=render(req,'index.html',workshops=ws,error=error,success=success,preview=False,booking_enabled=bookings_open()); r.status_code=status; return r
+def whatsapp_contact(c):
+    row=c.execute("SELECT setting_value FROM portal_settings WHERE setting_key='whatsapp_number'").fetchone()
+    number=row['setting_value'] if row else os.getenv('WHATSAPP_NUMBER','')
+    return number if re.fullmatch(r'[1-9][0-9]{7,14}',number or '') else ''
+
+def home(req, error='', success='', status=200, confirmation=None):
+    with db() as c:
+        ws=[workshop_view(w) for w in c.execute('SELECT * FROM workshops WHERE active=1 ORDER BY id')]
+        number=whatsapp_contact(c)
+    whatsapp_url=''
+    if confirmation and number:
+        message="Hello Techrution! I have submitted my workshop booking. Reference: "+confirmation['reference']+". Workshop: "+confirmation['workshop']+". Session: "+confirmation['date']+" at "+confirmation['time']+" PKT. Please verify my registration."
+        whatsapp_url="https://wa.me/"+number+"?"+urlencode({'text':message})
+    r=render(req,'index.html',workshops=ws,error=error,success=success,preview=False,booking_enabled=bookings_open(),whatsapp_url=whatsapp_url); r.status_code=status; return r
 
 @app.middleware('http')
 async def secure_headers(req,call_next):
@@ -122,7 +135,11 @@ async def secure_headers(req,call_next):
         try:
             if int(req.headers.get('content-length','0'))>MAX_UPLOAD+100_000: return Response('Upload too large (4 MB maximum).',413)
         except ValueError: return Response('Invalid request.',400)
-    response=await call_next(req)
+    try:
+        response=await call_next(req)
+    except Exception as exc:
+        logging.getLogger('techrution').error('Request failed: %s %s (%s)',req.method,req.url.path,type(exc).__name__)
+        raise
     response.headers['X-Content-Type-Options']='nosniff'
     response.headers['X-Frame-Options']='DENY'
     response.headers['Referrer-Policy']='same-origin'
@@ -136,12 +153,15 @@ def health():
 
 @app.get('/',response_class=HTMLResponse)
 def index(req:Request):
-    reference=req.session.pop('booking_confirmation','')
+    confirmation=req.session.get('booking_confirmation')
+    if not isinstance(confirmation,dict) or confirmation.get('reference')!=req.query_params.get('submitted'):
+        confirmation=None
+    reference=confirmation['reference'] if confirmation else ''
     if req.query_params.get('analytics')=='off':
         req.session['analytics_off']=True
     if not req.session.get('analytics_source'):
         req.session['analytics_source']=insights.traffic_source(req)
-    return home(req,success=f'Booking received! Reference: {reference}. Payment verification is pending.' if reference else '')
+    return home(req,success=f'Booking received! Reference: {reference}. Payment verification is pending.' if reference else '',confirmation=confirmation)
 
 @app.post('/book')
 def book(req:Request, token:str=Form(...), workshop_id:int=Form(...), session_slot:str=Form(...), name:str=Form(...), phone:str=Form(...), email:str=Form(...), receipt:UploadFile=File(...), consent:str=Form(...)):
@@ -175,8 +195,8 @@ def book(req:Request, token:str=Form(...), workshop_id:int=Form(...), session_sl
                 insights.own_event(c,req,'booking',w['title']+' / Booking')
             vid=insights.own_event(c,req,'submitted',w['title']+' / Payment submitted')
             if vid: c.execute('INSERT INTO analytics_booking_links VALUES(?,?,?)',(bid,insights.SITE,vid))
-    req.session['booking_confirmation']=bid[:12]
-    return redirect('/?submitted='+bid[:12]+'#workshops')
+    req.session['booking_confirmation']={'reference':bid[:12],'workshop':w['title'],'date':session_date,'time':session_time}
+    return redirect('/?submitted='+bid[:12]+'#booking-notice')
 
 @app.get('/admin/login')
 def login_page(req:Request):
@@ -194,7 +214,7 @@ def login(req:Request, token:str=Form(...), password:str=Form(...)):
         attempt=c.execute('SELECT * FROM login_attempts WHERE ip=?',(ip,)).fetchone()
         if attempt and attempt['attempts']>=5:
             response=render(req,'login.html',error='Too many sign-in attempts. Try again in 15 minutes.',configured=bool(ADMIN_PASSWORD)); response.status_code=429; return response
-        if not ADMIN_PASSWORD or not hmac.compare_digest(password,ADMIN_PASSWORD):
+        if not ADMIN_PASSWORD or not hmac.compare_digest(password.encode('utf-8'),ADMIN_PASSWORD.encode('utf-8')):
             c.execute('INSERT INTO login_attempts(ip,attempts,expires) VALUES(?,1,?) ON CONFLICT(ip) DO UPDATE SET attempts=attempts+1',(ip,current+900))
             return render(req,'login.html',error='Invalid password.',configured=bool(ADMIN_PASSWORD))
         c.execute('DELETE FROM login_attempts WHERE ip=?',(ip,))
@@ -207,13 +227,25 @@ def dashboard(req,error='',message=''):
     admin_only(req)
     with db() as c:
         ws=[workshop_view(w) for w in c.execute('SELECT * FROM workshops ORDER BY id')]
+        whatsapp_number=whatsapp_contact(c)
         bookings=[dict(r) for r in c.execute("SELECT id,workshop_title,session_date,session_time,name,phone,email,status,created_at,approved_at,sheet_status,sheet_error FROM bookings ORDER BY CASE status WHEN 'Pending' THEN 0 WHEN 'Approved' THEN 1 ELSE 2 END, created_at DESC")]
     counts={s:sum(r['status']==s for r in bookings) for s in ['Pending','Approved','Rejected']}
-    return render(req,'admin.html',workshops=ws,bookings=bookings,counts=counts,error=error,message=message,sheet_configured=bool(os.getenv('GOOGLE_SHEET_ID') and (os.getenv('GOOGLE_APPLICATION_CREDENTIALS') or os.getenv('GOOGLE_SERVICE_ACCOUNT_JSON'))))
+    return render(req,'admin.html',workshops=ws,bookings=bookings,counts=counts,error=error,message=message,whatsapp_number=whatsapp_number,sheet_configured=bool(os.getenv('GOOGLE_SHEET_ID') and (os.getenv('GOOGLE_APPLICATION_CREDENTIALS') or os.getenv('GOOGLE_SERVICE_ACCOUNT_JSON'))))
 @app.get('/admin')
 def admin(req:Request):
     if not req.session.get('admin'): return redirect('/admin/login')
     return dashboard(req,message=req.query_params.get('message',''))
+@app.post('/admin/contact')
+def save_contact(req:Request,token:str=Form(...),whatsapp_number:str=Form('')):
+    admin_only(req); check_csrf(req,token)
+    raw=re.sub(r'[\s()+-]','',whatsapp_number)
+    if raw.startswith('03') and len(raw)==11: raw='92'+raw[1:]
+    if raw and not re.fullmatch(r'[1-9][0-9]{7,14}',raw):
+        return dashboard(req,error='Enter a valid WhatsApp number in international format.')
+    with db() as c:
+        c.execute("INSERT INTO portal_settings(setting_key,setting_value) VALUES(?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value",('whatsapp_number',raw))
+    return redirect('/admin?message=WhatsApp+contact+saved')
+
 @app.post('/admin/workshops')
 def save_workshop(req:Request,token:str=Form(...),wid:int=Form(0),slug:str=Form(...),title:str=Form(...),category:str=Form(...),description:str=Form(...),topics:str=Form(...),start_date:str=Form(''),start_time:str=Form(''),active:int=Form(0)):
     admin_only(req); check_csrf(req,token)
