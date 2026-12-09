@@ -100,7 +100,7 @@ def workshop_view(w):
     d['topics_list']=[x.strip() for x in d['topics'].splitlines() if x.strip()]; return d
 
 def bookings_open():
-    return not ON_VERCEL or (os.getenv('BOOKINGS_OPEN')=='1' and len(ADMIN_PASSWORD)>=12 and bool(os.getenv('GOOGLE_SHEET_ID') and os.getenv('GOOGLE_SERVICE_ACCOUNT_JSON')))
+    return not ON_VERCEL or (os.getenv('BOOKINGS_OPEN')=='1' and len(ADMIN_PASSWORD)>=12)
 
 def csrf(req):
     if 'csrf' not in req.session: req.session['csrf']=secrets.token_urlsafe(32)
