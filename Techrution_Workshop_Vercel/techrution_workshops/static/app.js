@@ -10,9 +10,13 @@ for(const form of document.querySelectorAll('[data-confirm]'))form.addEventListe
 
 // First-party visitor events. No personal fields or receipt data are collected here.
 const publicPortal=document.getElementById('public-portal');
-if(publicPortal&&!preview){
+if(publicPortal&&!preview&&!navigator.webdriver){
  let visibleSection=null,currentPage=location.hash==='#workshops'?'workshops':location.hash==='#how-it-works'?'how':'landing',queue=Promise.resolve();
- const emit=(kind,page)=>{queue=queue.catch(()=>{}).then(()=>fetch('/analytics/event',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:publicPortal.dataset.analyticsToken,kind,page}),credentials:'same-origin',keepalive:true}).catch(()=>{}));};
+ let started=false;
+ const emit=(kind,page)=>{if(!started)return;queue=queue.catch(()=>{}).then(()=>fetch('/analytics/event',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:publicPortal.dataset.analyticsToken,kind,page}),credentials:'same-origin',keepalive:true}).catch(()=>{}));};
+ const start=e=>{if(started||document.visibilityState!=='visible'||(e&&!e.isTrusted))return;started=true;emit('visit',currentPage);};
+ for(const event of ['pointerdown','keydown','touchstart','scroll'])window.addEventListener(event,start,{passive:true});
+ setTimeout(()=>start(),5000);
  const section=()=>location.hash==='#how-it-works'?'how':location.hash.startsWith('#course-')||location.hash==='#workshops'?'workshops':'landing';
  function updatePage(){const d=document.querySelector('dialog[open]');const next=d&&/^(detail|book)-\d+$/.test(d.id)?d.id:(visibleSection||section());if(next!==currentPage){currentPage=next;emit(next.startsWith('detail-')?'details':next.startsWith('book-')?'booking':'page',next);}}
  document.addEventListener('click',()=>queueMicrotask(updatePage));

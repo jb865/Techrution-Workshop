@@ -24,17 +24,17 @@ class PortalTest(unittest.TestCase):
             dashboard=client.get('/admin'); self.assertEqual(dashboard.status_code,200); self.assertNotIn('name="venue"',dashboard.text); self.assertIn('id="pakistan-map"',dashboard.text); self.assertEqual(client.get('/static/pakistan-map.json').status_code,200)
             first=(now().date()+timedelta(days=1)).isoformat()
             r=client.post('/admin/workshops',data={'token':token(dashboard.text),'wid':1,'slug':'etsy','title':'Etsy Selling Workshop','category':'E-commerce','description':'Test workshop','topics':'Product research\nListings','start_date':first,'start_time':'18:00','active':1},follow_redirects=False); self.assertEqual(r.status_code,303)
-            visitor=TestClient(app); home=visitor.get('/?utm_source=facebook'); self.assertIn('03136024723',home.text); self.assertIn('data-analytics-token="'+token(home.text)+'"',home.text)
+            visitor=TestClient(app,headers={'user-agent':'Mozilla/5.0 Browser'}); home=visitor.get('/?utm_source=facebook'); self.assertIn('03136024723',home.text); self.assertIn(first+'|11:00',home.text); self.assertIn(first+'|18:00',home.text); self.assertIn('data-analytics-token="'+token(home.text)+'"',home.text)
             self.assertNotIn('Do not send payment', home.text)
             self.assertEqual(visitor.get('/admin/analytics/data').status_code,403)
-            for kind,page in [('details','detail-1'),('booking','book-1'),('heartbeat','book-1')]:
+            for kind,page in [('visit','landing'),('details','detail-1'),('booking','book-1'),('heartbeat','book-1')]:
                 r=visitor.post('/analytics/event',json={'token':token(home.text),'kind':kind,'page':page}); self.assertEqual(r.status_code,200,r.text)
             self.assertEqual(visitor.post('/analytics/event',json={'token':'wrong','kind':'page','page':'landing'}).status_code,403)
             self.assertEqual(visitor.post('/analytics/event',json={'token':token(home.text),'kind':'page','page':'private-data'}).status_code,400)
             img=io.BytesIO(); Image.new('RGB',(100,100),'white').save(img,format='PNG')
-            data={'token':token(home.text),'workshop_id':1,'session_date':first,'name':'Test Student','phone':'03001234567','email':'test@example.com','consent':'yes'}
+            data={'token':token(home.text),'workshop_id':1,'session_slot':first+'|18:00','name':'Test Student','phone':'03001234567','email':'test@example.com','consent':'yes'}
             r=visitor.post('/book',data=data,files={'receipt':('proof.png',img.getvalue(),'image/png')},follow_redirects=False); self.assertEqual(r.status_code,303,r.text[:500]); self.assertIn('submitted=',r.headers['location'])
-            with db() as c: b=c.execute('SELECT * FROM bookings').fetchone(); bid=b['id']; self.assertEqual(b['status'],'Pending')
+            with db() as c: b=c.execute('SELECT * FROM bookings').fetchone(); bid=b['id']; self.assertEqual(b['status'],'Pending'); self.assertEqual(b['session_time'],'18:00')
             self.assertNotIn('test@example.com',client.get('/admin/export').text)
             self.assertEqual(visitor.get('/admin/receipt/'+bid).status_code,403)
             self.assertEqual(client.get('/admin/receipt/'+bid).status_code,200)

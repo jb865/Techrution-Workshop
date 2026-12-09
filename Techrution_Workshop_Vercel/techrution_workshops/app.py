@@ -73,17 +73,34 @@ init()
 
 def now(): return datetime.now(TZ)
 def timestamp(): return now().isoformat(timespec='seconds')
-def session_for(w):
-    if not w['start_date'] or not w['start_time']: return None
-    first=date.fromisoformat(w['start_date']); current=now()
+CLASS_TIMES = (('11:00','Morning · 11:00 AM'),('18:00','Evening · 6:00 PM'))
+
+def session_options(w, current=None):
+    if not w['start_date']: return []
+    first=date.fromisoformat(w['start_date']); current=current or now()
     days=max(0,(current.date()-first).days)
-    next_date=first+timedelta(days=(days//5)*5)
-    while datetime.combine(next_date,datetime.strptime(w['start_time'],'%H:%M').time(),TZ)<=current: next_date+=timedelta(days=5)
-    return next_date.isoformat()
+    base=first+timedelta(days=(days//5)*5)
+    result=[]
+    for time_value, label in CLASS_TIMES:
+        next_date=base
+        if datetime.combine(next_date,datetime.strptime(time_value,'%H:%M').time(),TZ)<=current:
+            next_date+=timedelta(days=5)
+        result.append({'date':next_date.isoformat(),'time':time_value,'label':next_date.strftime('%d %b %Y')+' · '+label+' PKT','value':next_date.isoformat()+'|'+time_value})
+    return sorted(result,key=lambda x:(x['date'],x['time']))
+
+def session_for(w):
+    slots=session_options(w)
+    return slots[0]['date'] if slots else None
+
 def workshop_view(w):
-    d=dict(w); d['next_date']=session_for(w); d['date_label']=date.fromisoformat(d['next_date']).strftime('%d %b %Y') if d['next_date'] else 'Schedule coming soon'
-    d['time_label']=datetime.strptime(d['start_time'],'%H:%M').strftime('%I:%M %p').lstrip('0') if d['start_time'] else 'To be announced'
+    d=dict(w); d['slots']=session_options(w)
+    d['next_date']=d['slots'][0]['date'] if d['slots'] else None
+    d['date_label']=date.fromisoformat(d['next_date']).strftime('%d %b %Y') if d['next_date'] else 'Date to be announced'
+    d['time_label']='Morning 11 AM / Evening 6 PM'
     d['topics_list']=[x.strip() for x in d['topics'].splitlines() if x.strip()]; return d
+
+def bookings_open():
+    return not ON_VERCEL or (os.getenv('BOOKINGS_OPEN')=='1' and len(ADMIN_PASSWORD)>=12 and bool(os.getenv('GOOGLE_SHEET_ID') and os.getenv('GOOGLE_SERVICE_ACCOUNT_JSON')))
 
 def csrf(req):
     if 'csrf' not in req.session: req.session['csrf']=secrets.token_urlsafe(32)
@@ -97,7 +114,7 @@ def render(req, template, **kwargs):
 def redirect(url): return RedirectResponse(url,status_code=303)
 def home(req, error='', success='', status=200):
     with db() as c: ws=[workshop_view(w) for w in c.execute('SELECT * FROM workshops WHERE active=1 ORDER BY id')]
-    r=render(req,'index.html',workshops=ws,error=error,success=success,preview=False); r.status_code=status; return r
+    r=render(req,'index.html',workshops=ws,error=error,success=success,preview=False,booking_enabled=bookings_open()); r.status_code=status; return r
 
 @app.middleware('http')
 async def secure_headers(req,call_next):
@@ -110,7 +127,7 @@ async def secure_headers(req,call_next):
     response.headers['X-Frame-Options']='DENY'
     response.headers['Referrer-Policy']='same-origin'
     response.headers['Content-Security-Policy']="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
-    if req.url.path.startswith('/admin'): response.headers['Cache-Control']='no-store'
+    if req.url.path.startswith('/admin') or req.url.path=='/': response.headers['Cache-Control']='no-store'
     return response
 
 @app.get('/health')
@@ -120,14 +137,16 @@ def health():
 @app.get('/',response_class=HTMLResponse)
 def index(req:Request):
     reference=req.session.pop('booking_confirmation','')
-    if not req.session.get('admin'):
-        with db() as c:
-            insights.own_event(c,req,'visit','Landing page')
+    if req.query_params.get('analytics')=='off':
+        req.session['analytics_off']=True
+    if not req.session.get('analytics_source'):
+        req.session['analytics_source']=insights.traffic_source(req)
     return home(req,success=f'Booking received! Reference: {reference}. Payment verification is pending.' if reference else '')
 
 @app.post('/book')
-def book(req:Request, token:str=Form(...), workshop_id:int=Form(...), session_date:str=Form(...), name:str=Form(...), phone:str=Form(...), email:str=Form(...), receipt:UploadFile=File(...), consent:str=Form(...)):
+def book(req:Request, token:str=Form(...), workshop_id:int=Form(...), session_slot:str=Form(...), name:str=Form(...), phone:str=Form(...), email:str=Form(...), receipt:UploadFile=File(...), consent:str=Form(...)):
     check_csrf(req,token)
+    if not bookings_open(): return home(req,error='Registration is not open yet.',status=403)
     name=name.strip(); phone=re.sub(r'[\s-]','',phone); email=email.strip().lower()
     if not 2<=len(name)<=100 or not re.fullmatch(r'(?:\+92|0)3\d{9}',phone) or len(email)>254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or consent!='yes':
         return home(req,error='Please enter a valid name, Pakistani mobile number, email and consent.',status=400)
@@ -142,17 +161,20 @@ def book(req:Request, token:str=Form(...), workshop_id:int=Form(...), session_da
     digest=hashlib.sha256(raw).hexdigest(); bid=uuid.uuid4().hex
     with db() as c:
         w=c.execute('SELECT * FROM workshops WHERE id=? AND active=1',(workshop_id,)).fetchone()
-        if not w or not session_for(w) or session_for(w)!=session_date: return home(req,error='This session is no longer available. Refresh and select the current session.',status=400)
+        slot=next((s for s in session_options(w) if s['value']==session_slot),None) if w else None
+        if not slot: return home(req,error='This session is no longer available. Refresh and select the current session.',status=400)
+        session_date,session_time=slot['date'],slot['time']
         try:
-            c.execute('INSERT INTO bookings(id,workshop_id,workshop_title,session_date,session_time,name,phone,email,receipt,receipt_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(bid,w['id'],w['title'],session_date,w['start_time'],name,phone,email,cleaned,digest,timestamp()))
+            c.execute('INSERT INTO bookings(id,workshop_id,workshop_title,session_date,session_time,name,phone,email,receipt,receipt_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(bid,w['id'],w['title'],session_date,session_time,name,phone,email,cleaned,digest,timestamp()))
         except IntegrityError:
             c.rollback()
             return home(req,error='This screenshot or email is already registered for the selected session.',status=409)
-        vid=insights.visitor_id(req)
-        if not c.execute("SELECT 1 FROM analytics_events WHERE site=? AND vid=? AND kind='booking'",('workshops',vid)).fetchone():
-            insights.own_event(c,req,'booking',w['title']+' / Booking')
-        vid=insights.own_event(c,req,'submitted',w['title']+' / Payment submitted')
-        c.execute('INSERT INTO analytics_booking_links VALUES(?,?,?)',(bid,'workshops',vid))
+        if insights.eligible(req):
+            vid=insights.visitor_id(req)
+            if not c.execute("SELECT 1 FROM analytics_events WHERE site=? AND vid=? AND kind='booking'",(insights.SITE,vid)).fetchone():
+                insights.own_event(c,req,'booking',w['title']+' / Booking')
+            vid=insights.own_event(c,req,'submitted',w['title']+' / Payment submitted')
+            if vid: c.execute('INSERT INTO analytics_booking_links VALUES(?,?,?)',(bid,insights.SITE,vid))
     req.session['booking_confirmation']=bid[:12]
     return redirect('/?submitted='+bid[:12]+'#workshops')
 
@@ -198,10 +220,9 @@ def save_workshop(req:Request,token:str=Form(...),wid:int=Form(0),slug:str=Form(
     slug=re.sub(r'[^a-z0-9-]','',slug.lower().strip())
     if not slug or len(slug)>60 or not title.strip() or len(title)>120 or not category.strip() or len(category)>80 or not description.strip() or len(description)>1500 or not topics.strip() or len(topics)>3000: return dashboard(req,error='Complete all workshop fields with valid lengths.')
     try:
-        if bool(start_date)!=bool(start_time): raise ValueError()
-        if start_date: date.fromisoformat(start_date); datetime.strptime(start_time,'%H:%M')
-    except ValueError: return dashboard(req,error='Provide both a valid first date and time, or leave both blank.')
-    values=(slug,title.strip(),category.strip(),description.strip(),topics.strip(),start_date,start_time,'',int(bool(active)))
+        if start_date: date.fromisoformat(start_date)
+    except ValueError: return dashboard(req,error='Provide a valid first session date, or leave it blank.')
+    values=(slug,title.strip(),category.strip(),description.strip(),topics.strip(),start_date,'11:00,18:00' if start_date else '','',int(bool(active)))
     try:
         with db() as c:
             if wid: c.execute('UPDATE workshops SET slug=?,title=?,category=?,description=?,topics=?,start_date=?,start_time=?,venue=?,active=? WHERE id=?',(*values,wid))
@@ -236,7 +257,7 @@ def sync_sheet(c,bid):
         if not values:
             header_range=quote("'"+tab.replace("'","''")+"'!A1:J1",safe='')
             response=session.put(base+header_range,params={'valueInputOption':'RAW'},json={'values':[SHEET_HEADERS]},timeout=15); response.raise_for_status()
-        elif values[0]!=['Booking ID']: raise ValueError('Expected Booking ID in cell A1. Use a dedicated empty tab.')
+        elif not values[0] or values[0][0]!='Booking ID': raise ValueError('Expected Booking ID in cell A1. Use a dedicated empty tab.')
         if not any(r and r[0]==bid for r in values[1:]):
             append_range=quote("'"+tab.replace("'","''")+"'!A:J",safe='')
             response=session.post(base+append_range+':append',params={'valueInputOption':'RAW','insertDataOption':'INSERT_ROWS'},json={'values':[sheet_row(b)]},timeout=15); response.raise_for_status()
@@ -272,14 +293,14 @@ def export(req:Request):
 
 @app.post('/analytics/event')
 async def analytics_event(req:Request):
-    if req.session.get('admin'): return {'ok':True}
+    if not insights.eligible(req): return {'ok':True}
     try:
         payload=await req.json()
     except Exception: raise HTTPException(400,'Invalid event')
     if not isinstance(payload,dict) or not hmac.compare_digest(str(payload.get('token','')),req.session.get('csrf','invalid')):
         raise HTTPException(403,'Invalid event token')
     kind=payload.get('kind'); raw=payload.get('page')
-    if kind not in ('details','booking','page','heartbeat') or not isinstance(raw,str) or len(raw)>100: raise HTTPException(400,'Invalid event')
+    if kind not in ('visit','details','booking','page','heartbeat') or not isinstance(raw,str) or len(raw)>100: raise HTTPException(400,'Invalid event')
     with db() as c:
         page={'landing':'Landing page','workshops':'Workshop catalogue','how':'How to book'}.get(raw)
         match=re.fullmatch(r'(detail|book)-(\d+)',raw)
@@ -289,8 +310,10 @@ async def analytics_event(req:Request):
         if not page: raise HTTPException(400,'Unknown page')
         # Avoid repeat-click inflation in a short window.
         vid=insights.visitor_id(req)
-        last=c.execute('SELECT ts FROM analytics_events WHERE site=? AND vid=? AND kind=? AND page=? ORDER BY ts DESC LIMIT 1',('workshops',vid,kind,page)).fetchone()
+        last=c.execute('SELECT ts FROM analytics_events WHERE site=? AND vid=? AND kind=? AND page=? ORDER BY ts DESC LIMIT 1',(insights.SITE,vid,kind,page)).fetchone()
         if kind!='heartbeat' and last and time.time()-last['ts']<1: return {'ok':True}
+        if kind=='visit' and c.execute('SELECT 1 FROM analytics_visitors WHERE site=? AND vid=?',(insights.SITE,vid)).fetchone():
+            kind='heartbeat'
         insights.own_event(c,req,kind,page)
     return {'ok':True}
 

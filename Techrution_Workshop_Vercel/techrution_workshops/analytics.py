@@ -5,6 +5,15 @@ from urllib.parse import urlsplit, unquote
 
 ROOT = Path(__file__).resolve().parent
 STAGES = ('visit', 'details', 'booking', 'submitted')
+# Keep pre-launch/test analytics separate without deleting any historical records.
+SITE = 'workshops_live_v2'
+
+def eligible(req):
+    if req.session.get('admin') or req.session.get('analytics_off'): return False
+    ua=req.headers.get('user-agent','')
+    if not ua or re.search(r'bot|crawler|spider|headless|playwright|puppeteer|selenium|curl|wget|python-requests|httpx|uptime|vercel|lighthouse|preview|facebookexternalhit|slackbot|discordbot',ua,re.I): return False
+    if req.headers.get('sec-fetch-site','')=='cross-site': return False
+    return True
 
 def initialize(c):
     c.executescript('''
@@ -89,13 +98,14 @@ def record(c, site, vid, kind, page, source='Direct / unknown', geo=('', '', Non
     c.execute('INSERT INTO analytics_events(site,vid,kind,page,ts) VALUES(?,?,?,?,?)',(site,vid,kind,page,ts))
 
 def own_event(c, req, kind, page):
+    if not eligible(req): return None
     vid=visitor_id(req)
-    existing=c.execute('SELECT 1 FROM analytics_visitors WHERE site=? AND vid=?',('workshops',vid)).fetchone()
+    existing=c.execute('SELECT 1 FROM analytics_visitors WHERE site=? AND vid=?',(SITE,vid)).fetchone()
     geo=('', '', None, None) if existing else locate(req)
-    record(c,'workshops',vid,kind,page,traffic_source(req),geo)
+    record(c,SITE,vid,kind,page,req.session.get('analytics_source') or traffic_source(req),geo)
     return vid
 
-def summarize(c, site='workshops', days=30):
+def summarize(c, site=SITE, days=30):
     now=time.time(); start=now-days*86400; live=now-90
     # Cohort: first seen in period, so funnel stages share a denominator.
     visitors=c.execute('SELECT * FROM analytics_visitors WHERE site=? AND first_seen>=?',(site,start)).fetchall()
@@ -112,7 +122,7 @@ def summarize(c, site='workshops', days=30):
     # Session transitions (observed chronological steps, not geographic travel routes).
     routes=rows('''WITH seq AS (SELECT page,lag(page) OVER(PARTITION BY vid ORDER BY ts,id) AS previous FROM analytics_events WHERE site=? AND ts>=? AND kind IN ('visit','page','details','booking','submitted')) SELECT previous AS source,page AS destination,count(*) AS count FROM seq WHERE previous IS NOT NULL AND previous!=page GROUP BY previous,page ORDER BY count DESC LIMIT 30''',(site,start))
     counts={'submitted':0,'approved':0,'pending':0,'rejected':0,'revenue':0}
-    if site=='workshops':
+    if site==SITE:
         from datetime import datetime
         from zoneinfo import ZoneInfo
         cutoff=datetime.fromtimestamp(start,ZoneInfo('Asia/Karachi')).isoformat(timespec='seconds')
